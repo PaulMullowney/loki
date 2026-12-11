@@ -6,7 +6,6 @@
 
 from collections import  defaultdict
 
-from loki.analyse import dataflow_analysis_attached
 from loki.batch.item import ProcedureItem
 from loki.batch.transformation import Transformation
 from loki.expression.symbols import (
@@ -23,7 +22,9 @@ from loki.ir.find import FindNodes
 from loki.ir.transformer import Transformer
 from loki.tools import as_tuple, CaseInsensitiveDict
 from loki.types import BasicType, SymbolAttributes
-from loki.transformations.utilities import recursive_expression_map_update, single_variable_declaration
+from loki.transformations.utilities import (
+    recursive_expression_map_update, single_variable_declaration, get_integer_variable
+)
 
 
 __all__ = ['FtrPtrStackTransformation', 'DirectIdxStackTransformation']
@@ -46,6 +47,9 @@ class BaseStackTransformation(Transformation):
         (default: 'JD_{name}')
     int_kind : str, optional
         Integer kind (default: 'JWIM')
+    int_kind_module : str, optional
+        Module providing :data:`int_kind`; if given, it is imported wherever the
+        kind is not otherwise in scope (default: None)
     """
 
     _key = 'PoolAllocatorBaseTransformation'
@@ -60,7 +64,7 @@ class BaseStackTransformation(Transformation):
 
     def __init__(self, block_dim, horizontal,
                  stack_name='STACK', local_int_var_name_pattern='JD_{name}',
-                 int_kind='JWIM', driver_horizontal=None, **kwargs):
+                 int_kind='JWIM', int_kind_module=None, driver_horizontal=None, **kwargs):
 
         super().__init__(**kwargs)
         self.block_dim = block_dim
@@ -68,7 +72,29 @@ class BaseStackTransformation(Transformation):
         self.stack_name = stack_name
         self.local_int_var_name_pattern = local_int_var_name_pattern
         self.int_kind = int_kind
+        self.int_kind_module = int_kind_module
         self.driver_horizontal = driver_horizontal
+
+    def import_int_kind(self, routine):
+        if not self.int_kind_module:
+            return
+        name = self.int_kind.lower()
+        mod = self.int_kind_module.lower()
+        if not any(str(getattr(var.type, 'kind', '')).lower() == name for var in routine.variables):
+            return
+        scope = routine
+        while scope is not None:
+            if name in scope.variable_map or name in scope.imported_symbol_map:
+                return
+            if any(imp.module.lower() == mod and not imp.symbols for imp in scope.imports):
+                return
+            scope = getattr(scope, 'parent', None)
+        kind = DeferredTypeSymbol(self.int_kind)
+        for imp in routine.imports:
+            if imp.module.lower() == mod:
+                imp._update(symbols=imp.symbols + (kind,))
+                return
+        routine.spec.prepend(Import(module=self.int_kind_module, symbols=(kind,)))
 
 
     def _get_int_type(self, intent=None):
@@ -77,6 +103,21 @@ class BaseStackTransformation(Transformation):
             intent=intent
         )
     int_type = property(_get_int_type)
+
+    @staticmethod
+    def _convert_kwargs_if_positional(call):
+        """
+        Convert the keyword arguments of :data:`call` to positional arguments, but only if they
+        are exactly the next dummy arguments of the callee; otherwise an omitted optional argument
+        in between would receive the wrong actual argument.
+        """
+        if not call.kwarguments:
+            return
+        r_names = [arg.name.lower() for arg in call.routine.arguments]
+        kw_names = {kw.lower() for kw, _ in call.kwarguments}
+        nargs = len(call.arguments)
+        if kw_names == set(r_names[nargs:nargs + len(kw_names)]):
+            call.convert_kwargs_to_args()
 
     def transform_subroutine(self, routine, **kwargs):
 
@@ -93,13 +134,15 @@ class BaseStackTransformation(Transformation):
         # TODO: probably shouldn't happen here ...
         for call in FindNodes(CallStatement).visit(routine.body):
             if call.routine:
-                call.convert_kwargs_to_args()
+                self._convert_kwargs_if_positional(call)
 
         if role == 'kernel':
             stack_dict = self.apply_pool_allocator_to_temporaries(routine, item=item)
             if item:
                 stack_dict = self._determine_stack_size(routine, successors, stack_dict, item=item)
                 item.trafo_data[self._key]['stack_dict'] = stack_dict
+                # kernels pass on the stacks of their successors, whose kinds they may not import
+                self.import_allocation_types(routine, item)
 
             self.create_stacks_kernel(routine, stack_dict, successors)
 
@@ -109,6 +152,8 @@ class BaseStackTransformation(Transformation):
                 # import variable type specifiers used in stack allocations
                 self.import_allocation_types(routine, item)
             self.create_stacks_driver(routine, stack_dict, successors)
+
+        self.import_int_kind(routine)
 
     @classmethod
     def import_allocation_types(cls, routine, item):
@@ -190,6 +235,17 @@ class BaseStackTransformation(Transformation):
             type = self.int_type
         return Scalar(name=name, scope=scope, type=type)
 
+    def _get_block_size(self, routine):
+        """
+        Return the first block size expression (primary size or alias) whose root
+        variable is in scope of :data:`routine`, falling back to the primary size.
+        """
+        symbol_map = routine.symbol_map
+        for name in as_tuple(self.block_dim.sizes):
+            if name.split('%', maxsplit=1)[0] in symbol_map:
+                return get_integer_variable(routine, name)
+        return self._get_int_var(name=self.block_dim.size, scope=routine)
+
     def _get_kind_name(self, kind):
         if isinstance(kind, InlineCall):
             kind_name = kind.name
@@ -253,16 +309,21 @@ class BaseStackTransformation(Transformation):
                 # get position of optional arguments so we can place the stacks in front
                 arg_pos = [call.routine.arguments.index(arg) for arg in call.routine.arguments if arg.type.optional]
 
-                arguments = call.arguments
-                if arg_pos:
-                    # stack arguments have already been added to the routine call signature
-                    # so we have to subtract the number of stack arguments from the optional position
-                    arg_pos = min(arg_pos) - len(call_stack_args)
-                    arguments = arguments[:arg_pos] + as_tuple(call_stack_args) + arguments[arg_pos:]
-                else:
-                    arguments += as_tuple(call_stack_args)
+                # the stack dummies have already been added to the callee, in front of its first
+                # optional argument or last
+                end = min(arg_pos) if arg_pos else len(call.routine.arguments)
+                start = end - len(call_stack_args)
 
-                call_map[call] = call.clone(arguments=arguments)
+                if len(call.arguments) >= start:
+                    arguments = call.arguments[:start] + as_tuple(call_stack_args) + call.arguments[start:]
+                    new_call = call.clone(arguments=arguments)
+                else:
+                    # the positional arguments stop short of the stack dummies (e.g. an omitted optional
+                    # argument is followed by keyword arguments), so pass the stacks by keyword
+                    names = [arg.name for arg in call.routine.arguments[start:end]]
+                    new_call = call.clone(kwarguments=call.kwarguments + tuple(zip(names, call_stack_args)))
+                self._convert_kwargs_if_positional(new_call)
+                call_map[call] = new_call
 
         if call_map:
             routine.body = Transformer(call_map).visit(routine.body)
@@ -285,7 +346,7 @@ class BaseStackTransformation(Transformation):
         """
 
         # block variables
-        kgpblock = self._get_int_var(name=self.block_dim.size, scope=routine)
+        kgpblock = self._get_block_size(routine)
         jgpblock = self._get_int_var(name=self.block_dim.index, scope=routine)
 
         stack_vars = []
@@ -465,14 +526,13 @@ class BaseStackTransformation(Transformation):
         temporary_arrays = [
             var for var in routine.variables
             if isinstance(var, Array) and var not in arguments
+            and not (var.type.pointer or var.type.allocatable)
         ]
 
-        # Filter out unused vars
-        with dataflow_analysis_attached(routine):
-            temporary_arrays = [
-                var for var in temporary_arrays
-                if var.name.lower() in routine.body.defines_symbols
-            ]
+        # Filter out unused vars. Arrays that are only read or only passed to calls still need storage,
+        # and left as automatic arrays they end up in per-thread device memory.
+        used = {var.name.lower() for var in FindVariables().visit(routine.body)}
+        temporary_arrays = [var for var in temporary_arrays if var.name.lower() in used]
 
         # Filter out variables whose size is known at compile-time
         temporary_arrays = [
@@ -796,9 +856,9 @@ class FtrPtrStackTransformation(BaseStackTransformation):
     def adapt_temp_declarations(self, routine, temporary_arrays):
         # make sure relevant variables are declared in their own statement
         single_variable_declaration(routine, variables=[var.name for var in temporary_arrays])
-        # make them 'pointer' and 'contiguous'
+        # make them 'pointer' and 'contiguous'; a pointer cannot also be a 'target'
         for var in temporary_arrays:
-            routine.symbol_attrs[var.name] = var.type.clone(pointer=True, contiguous=True)
+            routine.symbol_attrs[var.name] = var.type.clone(pointer=True, contiguous=True, target=None)
         declarations = FindNodes(VariableDeclaration).visit(routine.spec)
         # adapt declarations
         decl_map = {}

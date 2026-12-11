@@ -402,3 +402,117 @@ end module kernel3_mod
     for key, kernels_stack_used_var in kernels_stack_used_vars.items():
         assert kernel1_assignments_map[kernels_stack_used_var][0] == kernels_stack_used_args[key]
         assert kernel1_assignments_map[kernel1_incr_vars[key][0]][0] == kernels_stack_used_var
+
+
+@pytest.mark.parametrize('stack_trafo', [FtrPtrStackTransformation, DirectIdxStackTransformation])
+@pytest.mark.parametrize('frontend', available_frontends(skip=[(OMNI, 'Inlines kind parameters.')]))
+def test_stack_allocator_read_only_and_call_arg_temporaries(frontend, block_dim, horizontal, stack_trafo, tmp_path):
+    """
+    Temporaries that are only read or only passed to a call must be stacked too;
+    temporaries that are not used at all must not be.
+    """
+
+    fcode_parkind_mod = """
+module parkind1
+  implicit none
+  integer, parameter :: jprb = selected_real_kind(13,300)
+  integer, parameter :: jpim = selected_int_kind(9)
+end module parkind1
+    """.strip()
+
+    fcode_driver = """
+module driver_mod
+  contains
+  subroutine driver(nlon, klev, nb, pout)
+    use parkind1, only: jpim, jprb
+    use kernel1_mod, only: kernel1
+    implicit none
+    integer(kind=jpim), intent(in) :: nlon, klev, nb
+    real(kind=jprb), intent(inout) :: pout(nlon, klev, nb)
+    integer(kind=jpim) :: jstart, jend, b
+
+    jstart = 1
+    jend = nlon
+    do b = 1, nb
+      call kernel1(nlon, klev, jstart, jend, pout(:,:,b))
+    enddo
+  end subroutine driver
+end module driver_mod
+    """.strip()
+
+    fcode_kernel1 = """
+module kernel1_mod
+  contains
+  subroutine kernel1(nlon, klev, jstart, jend, pout)
+    use parkind1, only: jpim, jprb
+    use kernel2_mod, only: kernel2
+    implicit none
+    integer(kind=jpim), intent(in) :: nlon, klev, jstart, jend
+    real(kind=jprb), intent(inout) :: pout(nlon, klev)
+    real(kind=jprb) :: zread(nlon, klev)
+    real(kind=jprb) :: zpass(nlon, klev)
+    real(kind=jprb) :: zunused(nlon, klev)
+    integer(kind=jpim) :: jl, jlev
+
+    call kernel2(nlon, klev, jstart, jend, zpass)
+    do jlev = 1, klev
+      do jl = jstart, jend
+        pout(jl, jlev) = zread(jl, jlev)
+      enddo
+    enddo
+  end subroutine kernel1
+end module kernel1_mod
+    """.strip()
+
+    fcode_kernel2 = """
+module kernel2_mod
+  contains
+  subroutine kernel2(nlon, klev, jstart, jend, pzz)
+    use parkind1, only: jpim, jprb
+    implicit none
+    integer(kind=jpim), intent(in) :: nlon, klev, jstart, jend
+    real(kind=jprb), intent(out) :: pzz(nlon, klev)
+
+    pzz(jstart:jend, :) = 0._jprb
+  end subroutine kernel2
+end module kernel2_mod
+    """.strip()
+
+    (tmp_path/'driver.F90').write_text(fcode_driver)
+    (tmp_path/'kernel1_mod.F90').write_text(fcode_kernel1)
+    (tmp_path/'kernel2_mod.F90').write_text(fcode_kernel2)
+    (tmp_path/'parkind_mod.F90').write_text(fcode_parkind_mod)
+    parkind_mod = Sourcefile.from_file(tmp_path/'parkind_mod.F90', frontend=frontend, xmods=[tmp_path])
+
+    config = {
+        'default': {
+            'mode': 'idem',
+            'role': 'kernel',
+            'expand': True,
+            'strict': True,
+            'ignore': ['parkind1'],
+        },
+        'routines': {
+            'driver': {'role': 'driver'}
+        }
+    }
+    scheduler = Scheduler(paths=[tmp_path], config=SchedulerConfig.from_dict(config), frontend=frontend,
+                          definitions=parkind_mod.definitions, xmods=[tmp_path])
+    scheduler.process(transformation=stack_trafo(block_dim=block_dim, horizontal=horizontal))
+
+    driver = scheduler['driver_mod#driver'].ir
+    kernel1 = scheduler['kernel1_mod#kernel1'].ir
+
+    driver_allocs = FindNodes(ir.Allocation).visit(driver.body)
+    assert len(driver_allocs) == 1
+    assert driver_allocs[0].variables[0].name.lower() == 'z_jprb_stack'
+    assert driver_allocs[0].variables[0].dimensions == (parse_expr('2*klev*nlon'), 'nb')
+
+    kernel1_vars = kernel1.variable_map
+    if stack_trafo == FtrPtrStackTransformation:
+        assert kernel1_vars['zread'].type.pointer
+        assert kernel1_vars['zpass'].type.pointer
+    else:
+        assert 'zread' not in kernel1_vars
+        assert 'zpass' not in kernel1_vars
+    assert not kernel1_vars['zunused'].type.pointer
